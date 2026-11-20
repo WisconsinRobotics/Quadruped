@@ -1,14 +1,19 @@
 #include <Arduino.h>
+#include <NocKinematics.h>
 #include "ODriveCAN.h"
 
+// CAN
 #define CAN_BAUDRATE 250000
-#define ODRV0_NODE_ID 0
-
 #include <FlexCAN_T4.h>
 #include "ODriveFlexCAN.hpp"
-struct ODriveStatus; // hack to prevent teensy compile error
 
 FlexCAN_T4<CAN1, RX_SIZE_256, TX_SIZE_16> can_intf;
+
+// Kinematics
+const int NUM_JOINTS = 3;
+float boneLengths[NUM_JOINTS - 1] = { 5.0, 4.0 };
+float gearRatios[NUM_JOINTS - 1]  = { 50.0f, 30.0f };
+NocKinematics::FABRIK* armSolver;
 
 bool setupCan() {
   can_intf.begin();
@@ -20,9 +25,9 @@ bool setupCan() {
   return true;
 }
 
-// Instantiate ODrive objects
-ODriveCAN odrv0(wrap_can_intf(can_intf), ODRV0_NODE_ID); // Standard CAN message ID
-ODriveCAN* odrives[] = {&odrv0}; // Make sure all ODriveCAN instances are accounted for here
+// Instantiate and store ODrive objects
+ODriveCAN odrv0(wrap_can_intf(can_intf), 0);
+ODriveCAN* odrives[] = {&odrv0};
 
 struct ODriveUserData {
   Heartbeat_msg_t last_heartbeat;
@@ -55,29 +60,47 @@ void onCanMessage(const CanMsg& msg) {
   }
 }
 
+// 2D Inverse Kinematics Function
+void updateArm(float targetX, float targetY, float targetZ) {
+  NocCore::Vector3 target(targetX, targetY, targetZ);
+  armSolver->solve(target);
+
+  // Solved positions
+  NocCore::Vector3 p0 = armSolver->getJointPosition(0);
+  NocCore::Vector3 p1 = armSolver->getJointPosition(1);
+  NocCore::Vector3 p2 = armSolver->getJointPosition(2);
+
+  // Absolute angles in radians
+  float theta1 = atan2(p1.y_val - p0.y_val, p1.x_val - p0.x_val);
+  float theta2Abs = atan2(p2.y_val - p1.y_val, p2.x_val - p1.x_val);
+
+  // Relative joint angles
+  float joint1Rad = theta1;
+  float joint2Rad = theta2Abs - theta1;
+
+  // Convert radians to ODrive motor turns
+  float motor1Turns = (joint1Rad / (2.0f * PI)) * gearRatios[0];
+  float motor2Turns = (joint2Rad / (2.0f * PI)) * gearRatios[1];
+
+  // TODO Send turns over CAN 
+}
+
 void setup() {
   Serial.begin(115200);
-
-  // Wait for up to 3 seconds for the serial port to be opened on the PC side.
-  // If no PC connects, continue anyway.
-  for (int i = 0; i < 30 && !Serial; ++i) {
-    delay(100);
-  }
-  delay(200);
-
-
-  Serial.println("Starting ODriveCAN demo");
 
   // Register callbacks for the heartbeat and encoder feedback messages
   odrv0.onFeedback(onFeedback, &odrv0_user_data);
   odrv0.onStatus(onHeartbeat, &odrv0_user_data);
 
-  // Configure and initialize the CAN bus interface. This function depends on
-  // your hardware and the CAN stack that you're using.
+  // Configure and initialize the CAN bus interface
   if (!setupCan()) {
     Serial.println("CAN failed to initialize: reset required");
-    while (true); // spin indefinitely
+    while (true);
   }
+
+  // Initialize kinematics
+  armSolver = new NocKinematics::FABRIK(boneLengths, NUM_JOINTS);
+  armSolver->setBasePosition(NocCore::Vector3(0, 0, 0));
 
   Serial.println("Waiting for ODrive...");
   while (!odrv0_user_data.received_heartbeat) {
@@ -86,32 +109,11 @@ void setup() {
 
   Serial.println("found ODrive");
 
-  // request bus voltage and current (1sec timeout)
-  Serial.println("attempting to read bus voltage and current");
-  Get_Bus_Voltage_Current_msg_t vbus;
-  if (!odrv0.request(vbus, 1000)) {
-    Serial.println("vbus request failed!");
-    while (true); // spin indefinitely
-  }
-
-  Serial.print("DC voltage [V]: ");
-  Serial.println(vbus.Bus_Voltage);
-  Serial.print("DC current [A]: ");
-  Serial.println(vbus.Bus_Current);
-
   Serial.println("Enabling closed loop control...");
   while (odrv0_user_data.last_heartbeat.Axis_State != ODriveAxisState::AXIS_STATE_CLOSED_LOOP_CONTROL) {
     odrv0.clearErrors();
     delay(1);
     odrv0.setState(ODriveAxisState::AXIS_STATE_CLOSED_LOOP_CONTROL);
-
-    // Pump events for 150ms. This delay is needed for two reasons;
-    // 1. If there is an error condition, such as missing DC power, the ODrive might
-    //    briefly attempt to enter CLOSED_LOOP_CONTROL state, so we can't rely
-    //    on the first heartbeat response, so we want to receive at least two
-    //    heartbeats (100ms default interval).
-    // 2. If the bus is congested, the setState command won't get through
-    //    immediately but can be delayed.
     for (int i = 0; i < 15; ++i) {
       delay(10);
       pumpEvents(can_intf);
@@ -122,31 +124,7 @@ void setup() {
 }
 
 void loop() {
-  pumpEvents(can_intf); // This is required on some platforms to handle incoming feedback CAN messages
-                        // Note that on MCP2515-based platforms, this will delay for a fixed 10ms.
-                        //
-                        // This has been found to reduce the number of dropped messages, however it can be removed
-                        // for applications requiring loop times over 100Hz.
+  pumpEvents(can_intf);
 
-  float SINE_PERIOD = 2.0f; // Period of the position command sine wave in seconds
-
-  float t = 0.001 * millis();
-  
-  float phase = t * (TWO_PI / SINE_PERIOD);
-
-  odrv0.setPosition(
-    sin(phase), // position
-    cos(phase) * (TWO_PI / SINE_PERIOD) // velocity feedforward (optional)
-  );
-
-  // print position and velocity for Serial Plotter
-  if (odrv0_user_data.received_feedback) {
-    Get_Encoder_Estimates_msg_t feedback = odrv0_user_data.last_feedback;
-    odrv0_user_data.received_feedback = false;
-    Serial.print("odrv0-pos:");
-    Serial.print(feedback.Pos_Estimate);
-    Serial.print(",");
-    Serial.print("odrv0-vel:");
-    Serial.println(feedback.Vel_Estimate);
-  }
+  odrv0.setPosition(10, 2);
 }
