@@ -12,7 +12,7 @@ FlexCAN_T4<CAN1, RX_SIZE_256, TX_SIZE_16> can_intf;
 // Kinematics
 const int NUM_JOINTS = 3;
 float boneLengths[NUM_JOINTS - 1] = { 5.0, 4.0 };
-float gearRatios[NUM_JOINTS - 1]  = { 50.0f, 30.0f };
+float gearRatios[NUM_JOINTS - 1] = { 50.0f, 30.0f };
 NocKinematics::FABRIK* armSolver;
 
 bool setupCan() {
@@ -27,7 +27,7 @@ bool setupCan() {
 
 // Instantiate and store ODrive objects
 ODriveCAN odrv0(wrap_can_intf(can_intf), 0);
-ODriveCAN* odrives[] = {&odrv0};
+ODriveCAN* odrives[] = { &odrv0 };
 
 struct ODriveUserData {
   Heartbeat_msg_t last_heartbeat;
@@ -55,9 +55,16 @@ void onFeedback(Get_Encoder_Estimates_msg_t& msg, void* user_data) {
 
 // Called for every message that arrives on the CAN bus
 void onCanMessage(const CanMsg& msg) {
-  for (auto odrive: odrives) {
+  for (auto odrive : odrives) {
     onReceive(msg, *odrive);
   }
+}
+
+// Keeps angle withing range [-PI, PI]
+float wrapAngle(float angle) {
+  while (angle > PI) angle -= 2.0f * PI;
+  while (angle < -PI) angle += 2.0f * PI;
+  return angle;
 }
 
 // 2D Inverse Kinematics Function
@@ -65,24 +72,37 @@ void updateArm(float targetX, float targetY, float targetZ) {
   NocCore::Vector3 target(targetX, targetY, targetZ);
   armSolver->solve(target);
 
-  // Solved positions
+  // Joint positions
   NocCore::Vector3 p0 = armSolver->getJointPosition(0);
   NocCore::Vector3 p1 = armSolver->getJointPosition(1);
   NocCore::Vector3 p2 = armSolver->getJointPosition(2);
 
-  // Absolute angles in radians
-  float theta1 = atan2(p1.y_val - p0.y_val, p1.x_val - p0.x_val);
-  float theta2Abs = atan2(p2.y_val - p1.y_val, p2.x_val - p1.x_val);
+  // Base rotation using solved end-effector
+  float dx = p2.x_val - p0.x_val;
+  float dy = p2.y_val - p0.y_val;
+  static float lastBaseRad = 0.0f;
+  float baseRad = (hypot(dx, dy) > 0.001f) ? atan2(dy, dx) : lastBaseRad; // Only change if the delta is significant
+  lastBaseRad = baseRad;
 
-  // Relative joint angles
-  float joint1Rad = theta1;
-  float joint2Rad = theta2Abs - theta1;
+  // Signed projection onto the arm's 2D reaching plane
+  float cosBase = cos(baseRad);
+  float sinBase = sin(baseRad);
+  float r1 = (p1.x_val - p0.x_val) * cosBase + (p1.y_val - p0.y_val) * sinBase; // Joint 1 horizontal pos accounting for turned base
+  float r2 = dx * cosBase + dy * sinBase; // Joint 2 horizontal pos accounting for turned base
 
-  // Convert radians to ODrive motor turns
-  float motor1Turns = (joint1Rad / (2.0f * PI)) * gearRatios[0];
-  float motor2Turns = (joint2Rad / (2.0f * PI)) * gearRatios[1];
+  // Calculate pitch angles
+  float shoulderPitch = atan2(p1.z_val - p0.z_val, r1);
+  float elbowPitch = wrapAngle(atan2(p2.z_val - p1.z_val, r2 - r1) - shoulderPitch);
 
-  // TODO Send turns over CAN 
+  // Convert angles to ODrive turns
+  float baseTurns = (baseRad / (2.0f * PI)) * gearRatios[0];
+  float shoulderTurns = ((shoulderPitch) / (2.0f * PI)) * gearRatios[1];
+  float elbowTurns = ((elbowPitch) / (2.0f * PI)) * gearRatios[2];
+
+  // TODO Send turns over CAN
+  odrv0.setPosition(baseTurns);
+  //odrv1.setPosition(shoulderTurns);
+  //odrv2.setPosition(elbowTurns);
 }
 
 void setup() {
@@ -95,7 +115,8 @@ void setup() {
   // Configure and initialize the CAN bus interface
   if (!setupCan()) {
     Serial.println("CAN failed to initialize: reset required");
-    while (true);
+    while (true)
+      ;
   }
 
   // Initialize kinematics
