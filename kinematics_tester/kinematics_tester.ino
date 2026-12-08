@@ -15,7 +15,7 @@ float wrapAngle(float angle) {
   return angle;
 }
 
-// 2D Inverse Kinematics Function
+// Inverse Kinematics Function
 void updateArm(float targetX, float targetY, float targetZ) {
   NocCore::Vector3 target(targetX, targetY, targetZ);
   armSolver->solve(target);
@@ -52,12 +52,12 @@ void updateArm(float targetX, float targetY, float targetZ) {
   float shoulderTurns = ((finalShoulderRad) / (2.0f * PI)) * gearRatios[1];
   float elbowTurns = ((finalElbowRad) / (2.0f * PI)) * gearRatios[2];
 
-  Serial.print("Joint Positions [0, 1, 2]");
+  Serial.println("Joint Positions [0, 1, 2]:");
   Serial.println(finalBaseRad);
   Serial.println(finalShoulderRad);
   Serial.println(finalElbowRad);
   
-  Serial.print("Motor Turns [base, shoulder, elbow]");
+  Serial.println("Motor Turns [base, shoulder, elbow]:");
   Serial.println(baseTurns);
   Serial.println(shoulderTurns);
   Serial.println(elbowTurns);
