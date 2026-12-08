@@ -108,6 +108,11 @@ void updateArm(float targetX, float targetY, float targetZ) {
 void setup() {
   Serial.begin(115200);
 
+  armSolver = new NocKinematics::FABRIK(boneLengths, NUM_JOINTS);
+  armSolver->setBasePosition(NocCore::Vector3(0, 0, 0));
+
+  updateArm(0, 0, 0);
+
   // Register callbacks for the heartbeat and encoder feedback messages
   odrv0.onFeedback(onFeedback, &odrv0_user_data);
   odrv0.onStatus(onHeartbeat, &odrv0_user_data);
